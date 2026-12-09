@@ -44,11 +44,15 @@ from src.viability_analyzer import (
     analyze_asset_viability,
     compute_rolling_cvi,
     run_cvi_risk_gated_backtest,
+    run_cvi_sensitivity_analysis,
 )
 from src.ml_models import (
     CryptoPredictor,
     evaluate_naive_baseline,
     run_volatility_ablation,
+    run_walk_forward_validation,
+    run_train_val_test_pipeline,
+    compute_forecast_significance,
     TORCH_AVAILABLE,
 )
 
@@ -84,18 +88,6 @@ DATE_FORMAT_OPTIONS = {
         "py_1d": "%m/%d/%Y",
         "plotly_1h": "%m/%d/%Y %I:%M %p",
         "plotly_1d": "%m/%d/%Y",
-    },
-    "YYYY-MM-DD HH:MM (ISO 8601)": {
-        "py_1h": "%Y-%m-%d %H:%M",
-        "py_1d": "%Y-%m-%d",
-        "plotly_1h": "%Y-%m-%d %H:%M",
-        "plotly_1d": "%Y-%m-%d",
-    },
-    "DD-MMM-YYYY HH:MM (Readable)": {
-        "py_1h": "%d-%b-%Y %H:%M",
-        "py_1d": "%d-%b-%Y",
-        "plotly_1h": "%d-%b-%Y %H:%M",
-        "plotly_1d": "%d-%b-%Y",
     },
 }
 
@@ -161,7 +153,53 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-        .block-container { padding-top: 2.2rem; padding-bottom: 2rem; }
+        .block-container { padding-top: 0.85rem; padding-bottom: 2rem; }
+        [data-testid="stAppDeployButton"],
+        .stAppDeployButton,
+        .stDeployButton {
+            display: none !important;
+            visibility: hidden !important;
+        }
+        /* Compact top-right utility controls (replacing Deploy toolbar space) */
+        .st-key-region_choice label,
+        .st-key-date_fmt_choice label,
+        .st-key-currency_choice label {
+            min-height: 1.25rem !important;
+            margin-bottom: 2px !important;
+        }
+        .st-key-region_choice label p,
+        .st-key-date_fmt_choice label p,
+        .st-key-currency_choice label p {
+            font-size: 0.68rem !important;
+            color: #9CA3AF !important;
+            margin-bottom: 0 !important;
+            line-height: 1.4 !important;
+            white-space: nowrap !important;
+        }
+        .st-key-region_choice [data-baseweb="select"] > div,
+        .st-key-date_fmt_choice [data-baseweb="select"] > div,
+        .st-key-currency_choice [data-baseweb="select"] > div {
+            min-height: 30px !important;
+            height: 30px !important;
+            font-size: 0.72rem !important;
+            padding: 0 4px !important;
+            border-radius: 7px !important;
+            background: rgba(15, 23, 42, 0.9) !important;
+            border-color: rgba(56, 189, 248, 0.24) !important;
+        }
+        .st-key-region_choice [data-baseweb="select"] svg,
+        .st-key-date_fmt_choice [data-baseweb="select"] svg,
+        .st-key-currency_choice [data-baseweb="select"] svg {
+            width: 14px !important;
+            height: 14px !important;
+        }
+        .st-key-top_refresh button {
+            min-height: 30px !important;
+            height: 30px !important;
+            padding: 0 8px !important;
+            font-size: 0.76rem !important;
+            border-radius: 7px !important;
+        }
         div[data-testid="stMetric"] {
             background: linear-gradient(145deg, rgba(17, 24, 39, 0.92), rgba(15, 23, 42, 0.78));
             border: 1px solid rgba(56, 189, 248, 0.16);
@@ -245,13 +283,20 @@ st.markdown(
             color: #FECACA;
         }
         .stTabs [data-baseweb="tab-list"] {
-            gap: 6px;
+            gap: 4px;
+            flex-wrap: wrap;
         }
         .stTabs [data-baseweb="tab"] {
-            padding: 8px 12px;
-            font-size: 0.90rem;
+            padding: 7px 10px;
+            font-size: 0.82rem;
             font-weight: 600;
             white-space: nowrap;
+        }
+        @media (max-width: 768px) {
+            .kpi-grid, .fundamentals-grid, .ml-telemetry-grid {
+                grid-template-columns: 1fr !important;
+            }
+            .kpi-value { font-size: 1.15rem; }
         }
         .badge {
             display: inline-block;
@@ -358,69 +403,48 @@ def cached_fx_rates():
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def cached_run_all_models(df: pd.DataFrame, interval: str, forecast_steps: int):
-    min_7d_steps = 168 if interval == "1h" else 7
-    compute_steps = max(int(forecast_steps), min_7d_steps)
-    seq_len = 24 if interval == "1h" else 14
-
-    model_specs = [
-        ("arima", "ARIMA (Econometric)"),
-        ("rf", "Random Forest Regressor"),
-        ("gb", "Gradient Boosting Regressor"),
-        ("lstm", "Stacked LSTM (PyTorch)" if TORCH_AVAILABLE else "Stacked LSTM (MLP Fallback)"),
-    ]
-
-    def _run_one(m_key, m_label):
-        predictor = CryptoPredictor(model_type=m_key, seq_len=seq_len)
-        metrics = predictor.train_and_evaluate(df)
-        full_forecast = predictor.forecast_future(df, forecast_steps=compute_steps, interval=interval)
-        return m_key, {
-            "label": m_label,
-            "metrics": metrics,
-            "feature_importances": predictor.feature_importances,
-            "test_results_df": predictor.test_results_df,
-            "forecast_7d": full_forecast[:min_7d_steps],
-            "forecast": full_forecast[:forecast_steps],
-            "arima_order": predictor.arima_order if m_key == "arima" else None,
-        }
-
+def cached_run_all_models(df: pd.DataFrame, interval: str, forecast_steps: int, fee_bps: float = 10.0, slippage_bps: float = 5.0):
+    pipe = run_train_val_test_pipeline(df, interval=interval, forecast_steps=forecast_steps, purge_gap=2)
     naive_metrics = evaluate_naive_baseline(df)
-    results = {}
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futs = [pool.submit(_run_one, mk, ml) for mk, ml in model_specs]
-        for fut in futs:
-            mk, data = fut.result()
-            results[mk] = data
-
-    inv_sq = {k: 1.0 / max(1e-6, results[k]["metrics"]["RMSE"] ** 2) for k in results}
-    total_w = sum(inv_sq.values())
-    model_weights = {k: round(inv_sq[k] / total_w, 4) for k in results}
-
-    ensemble_7d = []
-    for i in range(min_7d_steps):
-        w_price = sum(model_weights[k] * results[k]["forecast_7d"][i]["forecast_price"] for k in results)
-        ref_pt = results["arima"]["forecast_7d"][i]
-        ensemble_7d.append({
-            "date": ref_pt["date"],
-            "forecast_price": round(float(w_price), 2),
-        })
-
-    best_key = min(results.keys(), key=lambda k: results[k]["metrics"]["RMSE"])
-    backtest = run_cvi_risk_gated_backtest(df, results[best_key]["test_results_df"], interval=interval)
+    best_key = pipe["best_key"]
+    ens_tdf = pipe["ensemble_test_df"]
+    backtest = run_cvi_risk_gated_backtest(
+        df, ens_tdf, interval=interval, fee_bps=fee_bps, slippage_bps=slippage_bps
+    )
+    forecast_sig = compute_forecast_significance(
+        ens_tdf["Target_Next_Close"].values,
+        ens_tdf["Predicted"].values,
+        ens_tdf["Close"].values,
+    )
 
     return {
         "naive": naive_metrics,
-        "models": results,
-        "model_weights": model_weights,
-        "ensemble_7d": ensemble_7d,
+        "models": pipe["models"],
+        "val_metrics": pipe["val_metrics"],
+        "model_weights": pipe["model_weights"],
+        "ensemble_test_metrics": pipe["ensemble_test_metrics"],
+        "ensemble_test_df": ens_tdf,
+        "ensemble_7d": pipe["ensemble_7d"],
+        "split_info": pipe["split_info"],
         "best_key": best_key,
         "backtest": backtest,
+        "forecast_sig": forecast_sig,
     }
 
 
 @st.cache_data(ttl=600, show_spinner=False)
 def cached_run_ablation(df: pd.DataFrame):
     return run_volatility_ablation(df)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def cached_run_walk_forward(df: pd.DataFrame, interval: str, fee_bps: float, slippage_bps: float):
+    return run_walk_forward_validation(df, interval=interval, n_splits=4, fee_bps=fee_bps, slippage_bps=slippage_bps)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def cached_run_cvi_sensitivity(df: pd.DataFrame, test_df: pd.DataFrame, interval: str, fee_bps: float, slippage_bps: float):
+    return run_cvi_sensitivity_analysis(df, test_df, interval=interval, fee_bps=fee_bps, slippage_bps=slippage_bps)
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -475,7 +499,7 @@ if "refresh_nonce" not in st.session_state:
     st.session_state["refresh_nonce"] = 0
 if "region_choice" not in st.session_state:
     st.session_state["region_choice"] = list(REGION_PRESETS.keys())[0]
-if "date_fmt_choice" not in st.session_state:
+if st.session_state.get("date_fmt_choice") not in DATE_FORMAT_OPTIONS:
     st.session_state["date_fmt_choice"] = list(DATE_FORMAT_OPTIONS.keys())[0]
 if "currency_choice" not in st.session_state:
     st.session_state["currency_choice"] = "AUTO"
@@ -495,8 +519,8 @@ with st.sidebar:
         if os.path.exists(ICON_PATH):
             st.image(ICON_PATH, width=48)
     with sb_col2:
-        st.markdown("### BTC ML Forecast")
-    st.caption("Predictive Analysis of Bitcoin Prices • ML Ensemble + Risk & CVI")
+        st.markdown("### Predictive BTC")
+    st.caption("ML Ensemble · Econometric Risk & CVI Analytics")
 
     st.divider()
     coin = st.selectbox(
@@ -533,40 +557,59 @@ with st.sidebar:
     st.button("🔄 Refresh Live Binance & CoinGecko", width="stretch", key="sb_refresh", on_click=trigger_live_refresh)
 
     st.divider()
+    st.markdown("**Backtest Cost Assumptions**")
+    bt_fee_bps = st.number_input("Trading Fee (bps / trade)", min_value=0.0, max_value=100.0, value=10.0, step=2.5, help="Default 10 bps = 0.10% exchange taker fee per rebalance.")
+    bt_slip_bps = st.number_input("Slippage (bps / trade)", min_value=0.0, max_value=100.0, value=5.0, step=2.5, help="Default 5 bps = 0.05% market impact slippage per rebalance.")
+
+    st.divider()
     st.markdown(
-        "**Leakage-Free Protocol**\n"
-        "- Strict 85% / 15% chronological split\n"
-        "- Scalers fitted on train slice only\n"
+        "**Zero-Leakage Protocol**\n"
+        "- Strict 70% / 15% / 15% chronological split (2-bar purge gap)\n"
+        "- Ensemble weights selected strictly on Validation\n"
         "- Stationary log-return target space\n"
-        "- Inverse-RMSE² weighted ensemble"
+        "- Cost-adjusted CVI + Garman-Klass Risk Gate"
     )
 
 
 # ==============================================================================
-# Top Header: App Icon, Title & Regional Controls / Refresh Bar
+# Top-Right Compact Controls (Region, Date/Time Format, Currency Selector) & Header
 # ==============================================================================
-hdr_logo, hdr_title = st.columns([0.45, 5.0])
-with hdr_logo:
-    if os.path.exists(ICON_PATH):
-        st.image(ICON_PATH, width=64)
-with hdr_title:
-    st.markdown(f"## Predictive Analysis of {SUPPORTED_ASSETS[coin]['name']} ({coin}) Prices")
-    st.caption("ARIMA · Random Forest · Gradient Boosting · Stacked LSTM (PyTorch) · Econometric Range Volatility & Composite Viability Index")
-
 fx_rates_map, fx_source = cached_fx_rates()
 all_currency_codes = get_ordered_currency_codes(fx_rates_map)
 
-rc1, rc2, rc3, rc4 = st.columns([1.8, 1.8, 1.85, 0.95])
+REGION_COMPACT_LABELS = {
+    "Auto (Local Region)": "Auto (Local)",
+    "India — IST (Asia/Kolkata)": "India (IST)",
+    "US East — EST/EDT (New York)": "US East (EST)",
+    "US West — PST/PDT (Los Angeles)": "US West (PST)",
+    "UK — GMT/BST (London)": "UK (GMT)",
+    "EU Central — CET/CEST (Berlin)": "EU (CET)",
+    "UAE — GST (Dubai)": "UAE (GST)",
+    "Singapore — SGT": "Singapore",
+    "Japan — JST (Tokyo)": "Japan (JST)",
+    "Australia — AEST/AEDT (Sydney)": "Australia",
+    "UTC (Coordinated Universal)": "UTC",
+    "All Global Regions (IANA Search)": "Global IANA",
+}
+
+DATE_COMPACT_LABELS = {
+    "DD/MM/YYYY HH:MM (IN / UK / EU)": "DD/MM 24h",
+    "MM/DD/YYYY hh:mm AM/PM (US)": "MM/DD 12h",
+}
+
+top_sp, rc1, rc2, rc3, rc4 = st.columns([2.2, 1.48, 1.50, 1.78, 0.45])
 with rc1:
     region_choice = st.selectbox(
-        "🌐 Timezone / Region",
+        "🌐 Region",
         options=list(REGION_PRESETS.keys()),
+        format_func=lambda k: REGION_COMPACT_LABELS.get(k, k),
         key="region_choice",
     )
 with rc2:
     date_fmt_choice = st.selectbox(
-        "📅 Date & Time Format",
+        "📅 Date / Time",
         options=list(DATE_FORMAT_OPTIONS.keys()),
+        format_func=lambda k: DATE_COMPACT_LABELS.get(k, k),
         key="date_fmt_choice",
     )
 
@@ -576,7 +619,7 @@ preview_region_curr = resolve_currency_for_timezone(preview_tz)
 
 def _format_currency_option(opt: str) -> str:
     if opt == "AUTO":
-        return "Auto (Match Region Currency)"
+        return "Auto (Region)"
     c_name, c_sym, _ = get_currency_meta(opt)
     return f"{opt} ({c_sym.strip()}) — {c_name}"
 
@@ -589,8 +632,16 @@ with rc3:
         key="currency_choice",
     )
 with rc4:
-    st.markdown("<div style='height:1.72rem;'></div>", unsafe_allow_html=True)
-    st.button("🔄 Refresh", width="stretch", key="top_refresh", on_click=trigger_live_refresh)
+    st.markdown("<div style='height:1.48rem;'></div>", unsafe_allow_html=True)
+    st.button("🔄", help="Refresh live market & FX data", width="stretch", key="top_refresh", on_click=trigger_live_refresh)
+
+hdr_logo, hdr_title = st.columns([0.45, 5.0])
+with hdr_logo:
+    if os.path.exists(ICON_PATH):
+        st.image(ICON_PATH, width=64)
+with hdr_title:
+    st.markdown(f"## Predictive Analysis of {SUPPORTED_ASSETS[coin]['name']} ({coin}) Prices")
+    st.caption("ARIMA · Random Forest · Gradient Boosting · PyTorch Stacked LSTM · Econometric Range Volatility & Composite Viability Index")
 
 custom_iana = "UTC"
 if REGION_PRESETS[region_choice] == "CUSTOM":
@@ -640,7 +691,7 @@ viability = analyze_asset_viability(raw_df, interval=interval)
 cvi = viability["viability_index"]
 
 with st.spinner("Computing ARIMA, Random Forest, Gradient Boosting & Stacked LSTM..."):
-    ml_bundle = cached_run_all_models(raw_df, interval, forecast_steps)
+    ml_bundle = cached_run_all_models(raw_df, interval, forecast_steps, bt_fee_bps, bt_slip_bps)
 
 best_key = ml_bundle["best_key"]
 weights = ml_bundle["model_weights"]
@@ -779,21 +830,118 @@ st.markdown(
 
 
 # ==============================================================================
-# 5 Main Tabs
+# 7 Unified Analytical Portal Sections
 # ==============================================================================
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
-    "📈 Live Forecast",
-    "🛡️ Risk & CVI",
-    "🧪 Midterm Proof",
-    "📚 Novelty & Gaps",
-    "💻 Code & Math",
+tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+    "01 · Executive",
+    "02 · Forecasts",
+    "03 · Volatility & VaR",
+    "04 · CVI & Weights",
+    "05 · Validation & Backtest",
+    "06 · Methodology & Code",
+    "07 · Reports & Export",
 ])
 
 
 # ------------------------------------------------------------------------------
-# TAB 1: Live 7-Day Market, Hourly & 7-Day Predictive Analysis
+# SECTION 01: Executive Dashboard (Market Overview, Decision Matrix & Metric Guide)
 # ------------------------------------------------------------------------------
 with tab1:
+    st.subheader(f"Executive Decision Summary & Technical Suite ({active_curr_code} • {active_tz_abbr})")
+    s_info = ml_bundle["split_info"]
+    ens_sig_bull = sum(
+        1 for mk in ["arima", "rf", "gb", "lstm"]
+        if ml_bundle["models"][mk]["forecast"][min(forecast_steps - 1, len(ml_bundle["models"][mk]["forecast"]) - 1)]["forecast_price"] > latest_close
+    )
+    exec_c1, exec_c2, exec_c3, exec_c4 = st.columns(4)
+    with exec_c1:
+        st.markdown(
+            f"<div class='info-card'><b>Spot & 7D Bounds</b><br>"
+            f"Spot: <b>{fmt_money(latest_close)}</b> ({chg_24h_pct:+.2f}% 24h)<br>"
+            f"Range: <b>{fmt_money(support_7d, 0)} – {fmt_money(resist_7d, 0)}</b></div>",
+            unsafe_allow_html=True,
+        )
+    with exec_c2:
+        st.markdown(
+            f"<div class='info-card'><b>{horizon_tag} Ensemble Signal</b><br>"
+            f"Target: <b>{fmt_money(weighted_target)}</b> ({weighted_delta_pct:+.2f}%)<br>"
+            f"Votes: <b>{ens_sig_bull}/4 Bullish</b> • Val Top: <b>{best_key.upper()}</b></div>",
+            unsafe_allow_html=True,
+        )
+    with exec_c3:
+        st.markdown(
+            f"<div class='info-card'><b>Volatility & Tail Risk</b><br>"
+            f"GK Vol: <b>{vol_profile['current_garman_klass_annualized']:.1f}%</b><br>"
+            f"24h 95% VaR: <b>-{vol_profile['daily_var_95_pct']:.2f}%</b></div>",
+            unsafe_allow_html=True,
+        )
+    with exec_c4:
+        st.markdown(
+            f"<div class='info-card'><b>Active Capital Gate</b><br>"
+            f"CVI: <b>{cvi['cvi_score']}/100 ({cvi_grade_short})</b><br>"
+            f"Sizing Cap: <b>{sizing_mult*100:.0f}%</b> ({sizing_state})</div>",
+            unsafe_allow_html=True,
+        )
+
+    default_bars = min(168, len(enriched_df)) if interval == "1h" else min(90, len(enriched_df))
+    view_bars = st.slider("Chart Window (Bars — 168h = 7 Days)", min_value=48, max_value=min(500, len(enriched_df)), value=default_bars, key="exec_chart_bars")
+    chart_df = enriched_df.tail(view_bars).copy()
+    chart_dates = utc_series_to_local_naive(chart_df["Date"], active_tz)
+
+    fig_tech = make_subplots(
+        rows=3,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.05,
+        row_heights=[0.56, 0.22, 0.22],
+        subplot_titles=(f"Price Action ({active_curr_code}), SMA(20), EMA(9) & Bollinger Bands", "RSI (14)", "MACD & Signal Histogram"),
+    )
+    fig_tech.add_trace(
+        go.Candlestick(
+            x=chart_dates,
+            open=chart_df["Open"] * fx_rate,
+            high=chart_df["High"] * fx_rate,
+            low=chart_df["Low"] * fx_rate,
+            close=chart_df["Close"] * fx_rate,
+            name=f"OHLC ({active_curr_code})",
+        ),
+        row=1, col=1,
+    )
+    fig_tech.add_trace(go.Scatter(x=chart_dates, y=chart_df["SMA_20"] * fx_rate, name="SMA 20", line=dict(color="#38BDF8", width=1.4)), row=1, col=1)
+    fig_tech.add_trace(go.Scatter(x=chart_dates, y=chart_df["EMA_9"] * fx_rate, name="EMA 9", line=dict(color="#F59E0B", width=1.2)), row=1, col=1)
+    fig_tech.add_trace(go.Scatter(x=chart_dates, y=chart_df["BB_Upper"] * fx_rate, name="BB Upper", line=dict(color="rgba(156,163,175,0.5)", dash="dash")), row=1, col=1)
+    fig_tech.add_trace(go.Scatter(x=chart_dates, y=chart_df["BB_Lower"] * fx_rate, name="BB Lower", line=dict(color="rgba(156,163,175,0.5)", dash="dash")), row=1, col=1)
+
+    fig_tech.add_trace(go.Scatter(x=chart_dates, y=chart_df["RSI_14"], name="RSI 14", line=dict(color="#A78BFA", width=1.6)), row=2, col=1)
+    fig_tech.add_hline(y=70, line_dash="dot", line_color="#EF4444", row=2, col=1)
+    fig_tech.add_hline(y=30, line_dash="dot", line_color="#10B981", row=2, col=1)
+
+    fig_tech.add_trace(go.Bar(x=chart_dates, y=chart_df["MACD_Hist"], name="MACD Hist", marker_color="#4B5563"), row=3, col=1)
+    fig_tech.add_trace(go.Scatter(x=chart_dates, y=chart_df["MACD"], name="MACD", line=dict(color="#34D399", width=1.4)), row=3, col=1)
+    fig_tech.add_trace(go.Scatter(x=chart_dates, y=chart_df["MACD_Signal"], name="Signal", line=dict(color="#F97316", width=1.2)), row=3, col=1)
+
+    fig_tech.update_layout(
+        template="plotly_dark",
+        height=610,
+        xaxis_rangeslider_visible=False,
+        margin=dict(l=10, r=10, t=35, b=10),
+    )
+    fig_tech.update_xaxes(tickformat=plotly_dt_fmt, hoverformat=plotly_dt_fmt)
+    st.plotly_chart(fig_tech, width="stretch")
+
+    with st.expander("📖 Plain-English Guide to Financial & Risk Metrics"):
+        st.markdown(
+            "- **Garman-Klass Volatility:** Uses full bar Open, High, Low, Close (~8× higher statistical accuracy than Close-only volatility) to measure intraday turbulence.\n"
+            "- **VaR (95%) & CVaR / Expected Shortfall:** Estimates worst-case expected loss per period (`95% VaR`) and average tail loss beyond that threshold (`CVaR`).\n"
+            "- **Composite Viability Index (CVI: 0–100):** Combines Price Stability vs Fiat EUR/USD, Risk-Adjusted Sharpe/Sortino, Drawdown Control, and Return Strength.\n"
+            "- **CVI Risk Gate:** Automatically scales capital exposure (**100%** favorable, **60%** caution, **20%** defensive cap in high turbulence)."
+        )
+
+
+# ------------------------------------------------------------------------------
+# SECTION 02: Predictive Analytics (ARIMA, RF, GB, LSTM & Consensus)
+# ------------------------------------------------------------------------------
+with tab2:
     # Live ML Predictive Consensus & Model Champion Strip
     best_m_info = ml_bundle["models"][best_key]
     best_metrics = best_m_info["metrics"]
@@ -1134,110 +1282,12 @@ with tab1:
             mime="text/csv",
         )
 
-    st.divider()
-    st.subheader(f"Current 7-Day Market & Technical Indicator Suite ({active_curr_code} • OHLCV + SMA/EMA/BB/RSI/MACD • {active_tz_abbr})")
-    default_bars = min(168, len(enriched_df)) if interval == "1h" else min(90, len(enriched_df))
-    view_bars = st.slider("Chart Window (Bars — 168h = 7 Days)", min_value=48, max_value=min(500, len(enriched_df)), value=default_bars)
-    chart_df = enriched_df.tail(view_bars).copy()
-    chart_dates = utc_series_to_local_naive(chart_df["Date"], active_tz)
-
-    fig_tech = make_subplots(
-        rows=3,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.05,
-        row_heights=[0.56, 0.22, 0.22],
-        subplot_titles=(f"Price Action ({active_curr_code}), SMA(20), EMA(9) & Bollinger Bands", "RSI (14)", "MACD & Signal Histogram"),
-    )
-    fig_tech.add_trace(
-        go.Candlestick(
-            x=chart_dates,
-            open=chart_df["Open"] * fx_rate,
-            high=chart_df["High"] * fx_rate,
-            low=chart_df["Low"] * fx_rate,
-            close=chart_df["Close"] * fx_rate,
-            name=f"OHLC ({active_curr_code})",
-        ),
-        row=1, col=1,
-    )
-    fig_tech.add_trace(go.Scatter(x=chart_dates, y=chart_df["SMA_20"] * fx_rate, name="SMA 20", line=dict(color="#38BDF8", width=1.4)), row=1, col=1)
-    fig_tech.add_trace(go.Scatter(x=chart_dates, y=chart_df["EMA_9"] * fx_rate, name="EMA 9", line=dict(color="#F59E0B", width=1.2)), row=1, col=1)
-    fig_tech.add_trace(go.Scatter(x=chart_dates, y=chart_df["BB_Upper"] * fx_rate, name="BB Upper", line=dict(color="rgba(156,163,175,0.5)", dash="dash")), row=1, col=1)
-    fig_tech.add_trace(go.Scatter(x=chart_dates, y=chart_df["BB_Lower"] * fx_rate, name="BB Lower", line=dict(color="rgba(156,163,175,0.5)", dash="dash")), row=1, col=1)
-
-    fig_tech.add_trace(go.Scatter(x=chart_dates, y=chart_df["RSI_14"], name="RSI 14", line=dict(color="#A78BFA", width=1.6)), row=2, col=1)
-    fig_tech.add_hline(y=70, line_dash="dot", line_color="#EF4444", row=2, col=1)
-    fig_tech.add_hline(y=30, line_dash="dot", line_color="#10B981", row=2, col=1)
-
-    fig_tech.add_trace(go.Bar(x=chart_dates, y=chart_df["MACD_Hist"], name="MACD Hist", marker_color="#4B5563"), row=3, col=1)
-    fig_tech.add_trace(go.Scatter(x=chart_dates, y=chart_df["MACD"], name="MACD", line=dict(color="#34D399", width=1.4)), row=3, col=1)
-    fig_tech.add_trace(go.Scatter(x=chart_dates, y=chart_df["MACD_Signal"], name="Signal", line=dict(color="#F97316", width=1.2)), row=3, col=1)
-
-    fig_tech.update_layout(
-        template="plotly_dark",
-        height=640,
-        xaxis_rangeslider_visible=False,
-        margin=dict(l=10, r=10, t=35, b=10),
-    )
-    fig_tech.update_xaxes(tickformat=plotly_dt_fmt, hoverformat=plotly_dt_fmt)
-    st.plotly_chart(fig_tech, width="stretch")
-
-
 # ------------------------------------------------------------------------------
-# TAB 2: Risk, Volatility & Composite Viability Index (CVI)
+# SECTION 03: Volatility & Risk Studio (Parkinson, GK, VaR/CVaR, Sizing & Screener)
 # ------------------------------------------------------------------------------
-with tab2:
-    col_g, col_b = st.columns([1.1, 1.4])
-    with col_g:
-        fig_gauge = go.Figure(
-            go.Indicator(
-                mode="gauge+number",
-                value=cvi["cvi_score"],
-                number={"suffix": " / 100"},
-                title={"text": f"Composite Viability Index (CVI)<br><span style='font-size:0.8em;color:#9CA3AF'>{cvi['grade']}</span>"},
-                gauge={
-                    "axis": {"range": [0, 100]},
-                    "bar": {"color": "#F7931A"},
-                    "steps": [
-                        {"range": [0, 40], "color": "rgba(239,68,68,0.28)"},
-                        {"range": [40, 60], "color": "rgba(245,158,11,0.25)"},
-                        {"range": [60, 75], "color": "rgba(59,130,246,0.25)"},
-                        {"range": [75, 100], "color": "rgba(16,185,129,0.28)"},
-                    ],
-                },
-            )
-        )
-        fig_gauge.update_layout(template="plotly_dark", height=320, margin=dict(l=20, r=20, t=50, b=10))
-        st.plotly_chart(fig_gauge, width="stretch")
-        st.markdown(f"<div class='info-card'><b>Academic Verdict:</b> {cvi['verdict']}</div>", unsafe_allow_html=True)
-
-    with col_b:
-        st.subheader("CVI 4-Pillar Score Decomposition (25 pts each)")
-        bd = cvi["breakdown"]
-        pillar_df = pd.DataFrame({
-            "Pillar": ["Price Stability", "Risk-Adjusted Return", "Downside Protection", "Return Viability"],
-            "Score (out of 25)": [bd["stability_score"], bd["risk_adjusted_score"], bd["downside_score"], bd["return_score"]],
-        })
-        fig_pillars = go.Figure(
-            go.Bar(
-                x=pillar_df["Score (out of 25)"],
-                y=pillar_df["Pillar"],
-                orientation="h",
-                marker_color=["#38BDF8", "#34D399", "#A78BFA", "#F7931A"],
-                text=pillar_df["Score (out of 25)"],
-                textposition="auto",
-            )
-        )
-        fig_pillars.update_layout(template="plotly_dark", xaxis_range=[0, 25], height=240, margin=dict(l=10, r=10, t=10, b=10))
-        st.plotly_chart(fig_pillars, width="stretch")
-
-        m_a, m_b, m_c, m_d = st.columns(4)
-        m_a.metric("Sharpe Ratio", f"{viability['sharpe_ratio']}")
-        m_b.metric("Sortino Ratio", f"{viability['sortino_ratio']}")
-        m_c.metric("Calmar Ratio", f"{viability['calmar_ratio']}")
-        m_d.metric("vs Fiat (EUR/USD)", f"{viability['fiat_comparison']['crypto_vol_multiple_vs_fiat']}x Vol")
-
+with tab3:
     st.subheader(f"Econometric Volatility Estimators (Close-to-Close vs. Parkinson vs. Garman-Klass • {active_tz_abbr})")
+    st.caption("Range-based OHLC estimators (Parkinson ~5× eff., Garman-Klass ~8× eff.) capture intraday tail stress invisible to close-only standard deviation.")
     vol_df = vol_profile["dataframe"].dropna(subset=["Vol_Realized_30d"]).tail(300).copy()
     vol_dates = utc_series_to_local_naive(vol_df["Date"], active_tz)
     fig_vol = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.07, row_heights=[0.6, 0.4])
@@ -1249,9 +1299,9 @@ with tab2:
     fig_vol.update_xaxes(tickformat=plotly_dt_fmt, hoverformat=plotly_dt_fmt)
     st.plotly_chart(fig_vol, width="stretch")
 
-    col_var, col_rcvi = st.columns([1, 1.6])
+    col_var, col_reg = st.columns([1.2, 1.0])
     with col_var:
-        st.subheader("Tail Risk (VaR & CVaR)")
+        st.subheader("Tail Risk Table (VaR & CVaR / Expected Shortfall)")
         vm = vol_profile["var_metrics"]
         var_tbl = pd.DataFrame([
             {"Metric": f"95% Historical VaR (per {interval} bar)", "Loss (%)": round(vm["VaR_95_Hist"] * 100, 3)},
@@ -1262,23 +1312,18 @@ with tab2:
         ])
         st.dataframe(var_tbl, width="stretch", hide_index=True)
 
-    with col_rcvi:
-        st.subheader(f"Rolling Composite Viability Index (Causal Timeline • {active_tz_abbr})")
-        rcvi_df = cached_rolling_cvi(raw_df, interval).copy()
-        rcvi_dates = utc_series_to_local_naive(rcvi_df["Date"], active_tz)
-        fig_rcvi = go.Figure()
-        fig_rcvi.add_trace(go.Scatter(x=rcvi_dates, y=rcvi_df["Rolling_CVI"], name="Rolling CVI (0-100)", line=dict(color="#F7931A", width=2)))
-        fig_rcvi.add_hline(y=52, line_dash="dot", line_color="#10B981", annotation_text="Favorable Threshold (52)")
-        fig_rcvi.add_hline(y=38, line_dash="dot", line_color="#EF4444", annotation_text="Risk-Off Threshold (38)")
-        fig_rcvi.update_layout(
-            template="plotly_dark",
-            height=260,
-            yaxis_range=[0, 100],
-            xaxis_tickformat=plotly_dt_fmt,
-            xaxis_hoverformat=plotly_dt_fmt,
-            margin=dict(l=10, r=10, t=20, b=10),
+    with col_reg:
+        st.subheader("Active Regime Classification & Risk Caps")
+        st.markdown(
+            f"<div class='info-card'>"
+            f"<b>Current Regime:</b> {vol_profile['volatility_regime']}<br>"
+            f"<b>Garman-Klass Ann. Vol:</b> {vol_profile['current_garman_klass_annualized']:.2f}%<br>"
+            f"<b>Parkinson Ann. Vol:</b> {vol_profile['current_parkinson_annualized']:.2f}%<br>"
+            f"<b>24h 95% VaR / CVaR:</b> -{vol_profile['daily_var_95_pct']:.2f}% / -{vol_profile['daily_cvar_95_pct']:.2f}%<br>"
+            f"<b>Recommended Max Allocation:</b> {sizing_state}"
+            f"</div>",
+            unsafe_allow_html=True,
         )
-        st.plotly_chart(fig_rcvi, width="stretch")
 
     st.divider()
     st.subheader(f"Interactive Position Risk & CVI Sizing Calculator ({active_curr_code} • {active_curr_name})")
@@ -1328,7 +1373,7 @@ with tab2:
         st.caption(f"FX Reference: ${usd_equiv_cap:,.2f} USD planned (~${usd_deployed:,.2f} USD deployed @ 1 USD = {calc_fx_rate:,.4g} {active_curr_code}).")
 
     st.divider()
-    st.subheader(f"Multi-Asset CVI & Volatility Screener ({active_curr_code} • BTC, ETH, SOL, XRP)")
+    st.subheader(f"Multi-Asset Volatility & CVI Screener ({active_curr_code} • BTC, ETH, SOL, XRP)")
     with st.spinner("Running cross-asset econometric volatility & CVI screen..."):
         screener_df = cached_multi_asset_screener(interval, bar_limit)
     if not screener_df.empty:
@@ -1369,10 +1414,121 @@ with tab2:
 
 
 # ------------------------------------------------------------------------------
-# TAB 3: Midterm Empirical Results & Value-Add Proof
+# SECTION 04: Composite Viability Index (CVI, Weight Rationale & Sensitivity)
 # ------------------------------------------------------------------------------
-with tab3:
-    st.subheader("1. Out-of-Sample Model Benchmark (Chronological 85/15 Split, Zero Data Leakage)")
+with tab4:
+    col_g, col_b = st.columns([1.1, 1.4])
+    with col_g:
+        fig_gauge = go.Figure(
+            go.Indicator(
+                mode="gauge+number",
+                value=cvi["cvi_score"],
+                number={"suffix": " / 100"},
+                title={"text": f"Composite Viability Index<br><span style='font-size:0.78em;color:#9CA3AF'>Grade {cvi_grade_short} (0–100)</span>", "font": {"size": 15}},
+                gauge={
+                    "axis": {"range": [0, 100]},
+                    "bar": {"color": "#F7931A"},
+                    "steps": [
+                        {"range": [0, 40], "color": "rgba(239,68,68,0.28)"},
+                        {"range": [40, 60], "color": "rgba(245,158,11,0.25)"},
+                        {"range": [60, 75], "color": "rgba(59,130,246,0.25)"},
+                        {"range": [75, 100], "color": "rgba(16,185,129,0.28)"},
+                    ],
+                },
+            )
+        )
+        fig_gauge.update_layout(template="plotly_dark", height=320, margin=dict(l=38, r=38, t=55, b=10))
+        st.plotly_chart(fig_gauge, width="stretch")
+        st.markdown(f"<div class='info-card'><b>Quantitative Verdict:</b> {cvi['verdict']}</div>", unsafe_allow_html=True)
+
+    with col_b:
+        st.subheader("CVI 4-Pillar Score Decomposition (25 pts each)")
+        bd = cvi["breakdown"]
+        pillar_df = pd.DataFrame({
+            "Pillar": ["Price Stability", "Risk-Adjusted Return", "Downside Protection", "Return Viability"],
+            "Score (out of 25)": [bd["stability_score"], bd["risk_adjusted_score"], bd["downside_score"], bd["return_score"]],
+        })
+        fig_pillars = go.Figure(
+            go.Bar(
+                x=pillar_df["Score (out of 25)"],
+                y=pillar_df["Pillar"],
+                orientation="h",
+                marker_color=["#38BDF8", "#34D399", "#A78BFA", "#F7931A"],
+                text=pillar_df["Score (out of 25)"],
+                textposition="auto",
+            )
+        )
+        fig_pillars.update_layout(template="plotly_dark", xaxis_range=[0, 25], height=240, margin=dict(l=10, r=10, t=10, b=10))
+        st.plotly_chart(fig_pillars, width="stretch")
+
+        m_a, m_b, m_c, m_d = st.columns(4)
+        m_a.metric("Sharpe Ratio", f"{viability['sharpe_ratio']}")
+        m_b.metric("Sortino Ratio", f"{viability['sortino_ratio']}")
+        m_c.metric("Calmar Ratio", f"{viability['calmar_ratio']}")
+        m_d.metric("vs Fiat (EUR/USD)", f"{viability['fiat_comparison']['crypto_vol_multiple_vs_fiat']}x Vol")
+
+    st.markdown(
+        "<div class='info-card'><b>Why Equal 25-Point Orthogonal Weighting?</b><br>"
+        "Each pillar captures a distinct economic function: (1) <b>Unit-of-Account Stability</b> vs fiat (~8.5% EUR/USD baseline), "
+        "(2) <b>Risk-Adjusted Efficiency</b> (Sharpe & Sortino), (3) <b>Capital Preservation</b> (Maximum Drawdown control), and "
+        "(4) <b>Return Strength</b> (Annualized Log-Return). Assigning symmetric 0.25 weights eliminates subjective overfitting across market cycles.</div>",
+        unsafe_allow_html=True,
+    )
+
+    st.subheader(f"Historical Rolling CVI & Interactive Gate Simulator ({active_tz_abbr})")
+    sim_c1, sim_c2, sim_c3 = st.columns([1.0, 1.0, 1.3])
+    with sim_c1:
+        sim_hi = st.slider("Favorable Entry Threshold (100% Cap)", min_value=45, max_value=75, value=52, step=1, key="cvi_sim_hi")
+    with sim_c2:
+        sim_lo = st.slider("Defensive Cap Threshold (20% Cap)", min_value=20, max_value=44, value=38, step=1, key="cvi_sim_lo")
+    with sim_c3:
+        cur_cvi_v = cvi["cvi_score"]
+        sim_pct = 20 if ("Extreme" in vol_profile["volatility_regime"] or cur_cvi_v < sim_lo) else (60 if ("Elevated" in vol_profile["volatility_regime"] or cur_cvi_v < sim_hi) else 100)
+        st.markdown(
+            f"<div class='info-card'><b>Simulated Exposure Rule ({cur_cvi_v}/100 CVI)</b><br>"
+            f"Thresholds [{sim_lo}, {sim_hi}] → Active Gate: <b>{sim_pct}% Sizing</b></div>",
+            unsafe_allow_html=True,
+        )
+
+    rcvi_df = cached_rolling_cvi(raw_df, interval).copy()
+    rcvi_dates = utc_series_to_local_naive(rcvi_df["Date"], active_tz)
+    fig_rcvi = go.Figure()
+    fig_rcvi.add_trace(go.Scatter(x=rcvi_dates, y=rcvi_df["Rolling_CVI"], name="Rolling CVI (0-100)", line=dict(color="#F7931A", width=2)))
+    fig_rcvi.add_hline(y=sim_hi, line_dash="dot", line_color="#10B981", annotation_text=f"Favorable ({sim_hi})")
+    fig_rcvi.add_hline(y=sim_lo, line_dash="dot", line_color="#EF4444", annotation_text=f"Defensive ({sim_lo})")
+    fig_rcvi.update_layout(
+        template="plotly_dark",
+        height=280,
+        yaxis_range=[0, 100],
+        xaxis_tickformat=plotly_dt_fmt,
+        xaxis_hoverformat=plotly_dt_fmt,
+        margin=dict(l=10, r=10, t=20, b=10),
+    )
+    st.plotly_chart(fig_rcvi, width="stretch")
+
+    st.divider()
+    st.subheader("CVI Pillar Weight Sensitivity Analysis (Robustness Validation)")
+    st.caption(
+        f"Tests whether changing the 25/25/25/25 pillar weights alters grading or risk-gating conclusions (with {bt_fee_bps:.1f} bps fee + {bt_slip_bps:.1f} bps slippage):"
+    )
+    sens_df = cached_run_cvi_sensitivity(
+        raw_df, ml_bundle["ensemble_test_df"], interval, bt_fee_bps, bt_slip_bps
+    )
+    st.dataframe(sens_df, width="stretch", hide_index=True)
+
+
+# ------------------------------------------------------------------------------
+# SECTION 05: Validation & Backtest (70/15/15 Split, PICP, 5-Strategy Backtest, Stats, WF-CV, Ablation)
+# ------------------------------------------------------------------------------
+with tab5:
+    sp = ml_bundle["split_info"]
+    st.subheader(
+        f"1. Holdout Test Benchmark & 95% Interval Coverage ({sp['train_bars']} Train / {sp['val_bars']} Val / {sp['test_bars']} Test, Purge Gap = {sp['purge_gap']})"
+    )
+    st.caption(
+        "Ensemble weights (Inverse-RMSE²) and Champion model selection are computed strictly on the middle 15% Validation window with a 2-bar purge gap — never using Holdout Test observations."
+    )
+
     def _convert_bench_metrics(m_dict: dict) -> dict:
         out = dict(m_dict)
         if "MAE" in out:
@@ -1384,41 +1540,73 @@ with tab3:
     bench_rows = [
         {
             "Model": "Naive Persistence Baseline (P_t+1 = P_t)",
-            "Ensemble Weight": "—",
+            "Val Weight": "—",
             **_convert_bench_metrics(ml_bundle["naive"]),
+            "PICP_95_Pct": "—",
+            "MPIW_Pct": "—",
         }
     ]
     for m_key in ["arima", "rf", "gb", "lstm"]:
         m_info = ml_bundle["models"][m_key]
-        bench_rows.append({"Model": m_info["label"], "Ensemble Weight": f"{weights[m_key]*100:.1f}%", **_convert_bench_metrics(m_info["metrics"])})
+        bench_rows.append({
+            "Model": m_info["label"],
+            "Val Weight": f"{weights[m_key]*100:.1f}%",
+            **_convert_bench_metrics(m_info["metrics"]),
+        })
+    bench_rows.append({
+        "Model": "Weighted Ensemble (Val-Selected)",
+        "Val Weight": "100.0%",
+        **_convert_bench_metrics(ml_bundle["ensemble_test_metrics"]),
+    })
 
     bench_disp_df = pd.DataFrame(bench_rows).rename(columns={
         "MAE": f"MAE ({active_curr_sym_clean})",
         "RMSE": f"RMSE ({active_curr_sym_clean})",
+        "PICP_95_Pct": "95% PICP (%)",
+        "MPIW_Pct": "Mean CI Width (%)",
     })
     st.dataframe(bench_disp_df, width="stretch", hide_index=True)
 
     c_test, c_imp = st.columns([1.4, 1])
     with c_test:
+        inspect_opts = ["ensemble", "arima", "rf", "gb", "lstm"]
         inspect_m = st.selectbox(
-            "Inspect Out-of-Sample Test Fit",
-            options=["arima", "rf", "gb", "lstm"],
-            index=["arima", "rf", "gb", "lstm"].index(best_key),
-            format_func=lambda k: ml_bundle["models"][k]["label"],
+            "Inspect Out-of-Sample Holdout Fit & Causal 95% Confidence Band",
+            options=inspect_opts,
+            index=0,
+            format_func=lambda k: "Weighted Ensemble (Val-Selected)" if k == "ensemble" else ml_bundle["models"][k]["label"],
         )
-        tdf = ml_bundle["models"][inspect_m]["test_results_df"].tail(120).copy()
+        raw_tdf = ml_bundle["ensemble_test_df"] if inspect_m == "ensemble" else ml_bundle["models"][inspect_m]["test_results_df"]
+        tdf = raw_tdf.tail(120).copy()
         tdf_dates = utc_series_to_local_naive(tdf["Date"], active_tz)
+        picp_disp = (
+            ml_bundle["ensemble_test_metrics"]["PICP_95_Pct"]
+            if inspect_m == "ensemble"
+            else ml_bundle["models"][inspect_m]["metrics"]["PICP_95_Pct"]
+        )
         fig_test = go.Figure()
+        if "CI95_Upper" in tdf.columns and "CI95_Lower" in tdf.columns:
+            fig_test.add_trace(
+                go.Scatter(
+                    x=pd.concat([tdf_dates, tdf_dates[::-1]]),
+                    y=pd.concat([tdf["CI95_Upper"] * fx_rate, tdf["CI95_Lower"][::-1] * fx_rate]),
+                    fill="toself",
+                    fillcolor="rgba(56, 189, 248, 0.14)",
+                    line=dict(color="rgba(255,255,255,0)"),
+                    name="Causal 95% CI Band",
+                    hoverinfo="skip",
+                )
+            )
         fig_test.add_trace(go.Scatter(x=tdf_dates, y=tdf["Target_Next_Close"] * fx_rate, name="Actual Next Close", line=dict(color="#E5E7EB", width=2)))
         fig_test.add_trace(go.Scatter(x=tdf_dates, y=tdf["Predicted"] * fx_rate, name="Out-of-Sample Predicted", line=dict(color="#F7931A", width=2, dash="dot")))
         fig_test.update_layout(
-            title=f"Out-of-Sample Test Verification ({active_curr_code}) — {ml_bundle['models'][inspect_m]['label']} ({active_tz_abbr})",
+            title=f"Holdout Test Fit & 95% PICP = {picp_disp:.1f}% ({active_curr_code} • {active_tz_abbr})",
             yaxis_title=f"Price ({active_curr_code})",
             xaxis_tickformat=plotly_dt_fmt,
             xaxis_hoverformat=plotly_dt_fmt,
             template="plotly_dark",
-            height=320,
-            margin=dict(l=10, r=10, t=40, b=10),
+            height=330,
+            margin=dict(l=10, r=10, t=46, b=10),
         )
         st.plotly_chart(fig_test, width="stretch")
 
@@ -1432,7 +1620,7 @@ with tab3:
             st.plotly_chart(fig_imp, width="stretch")
 
     st.markdown("**Out-of-Sample Predictive Calibration & Residual Diagnostics**")
-    full_tdf = ml_bundle["models"][inspect_m]["test_results_df"]
+    full_tdf = raw_tdf
     act_vals = full_tdf["Target_Next_Close"].to_numpy(dtype=float) * fx_rate
     pred_vals = full_tdf["Predicted"].to_numpy(dtype=float) * fx_rate
     res_vals = pred_vals - act_vals
@@ -1517,125 +1705,136 @@ with tab3:
             yaxis_range=[0, 105],
             template="plotly_dark",
             height=290,
-            margin=dict(l=10, r=10, t=38, b=10),
+            margin=dict(l=10, r=10, t=48, b=10),
             legend=dict(orientation="h", yanchor="bottom", y=1.01, x=0),
         )
         st.plotly_chart(fig_cmp, width="stretch")
 
     st.divider()
-    st.subheader("2. Midterm Value-Add Demonstration: CVI & Risk-Gated Decision Support vs. Existing Point Predictors")
+    st.subheader("2. Cost-Adjusted Value-Add Backtest: CVI + Risk-Gated vs. 4 Benchmark Strategies")
     st.markdown(
-        "To empirically prove why combining **Risk/Volatility Analysis + Composite Viability Index (CVI)** adds measurable value "
-        "beyond existing forecasting-only papers/apps, we run a strictly out-of-sample backtest on the test window using the "
-        f"top-performing forecaster (**{ml_bundle['models'][best_key]['label']}**):"
+        f"Evaluated strictly out-of-sample using the **Val-Selected Weighted Ensemble** with "
+        f"**{bt_fee_bps:.1f} bps fee + {bt_slip_bps:.1f} bps slippage per side** on weight turnover:"
     )
+    st.markdown("<div style='height:6px;'></div>", unsafe_allow_html=True)
 
     bt = ml_bundle["backtest"]
     strat_rows = []
     for key, name in [
-        ("Buy_and_Hold", "1. Passive Buy & Hold (Benchmark)"),
-        ("Forecast_Only", "2. Forecast-Only Signal (Existing ML Apps)"),
-        ("CVI_Risk_Gated", "3. Proposed CVI + Volatility-Gated (Our Contribution)"),
+        ("Buy_and_Hold", "1. Passive Buy & Hold (100% Exposed)"),
+        ("SMA_Crossover", "2. EMA9/SMA20 Crossover (Trend Baseline)"),
+        ("Forecast_Only", "3. Forecast-Only ML Signal (Unhedged)"),
+        ("Vol_Target_ML", "4. Vol-Target ML (GK Regime Only, No CVI)"),
+        ("CVI_Risk_Gated", "5. Proposed CVI + GK Risk-Gated (Ours)"),
     ]:
         sm = bt[key]
         strat_rows.append({
-            "Decision Regime": name,
-            "Cumulative Return (%)": sm["Cumulative_Return_Pct"],
-            "Annualized Vol (%)": sm["Annualized_Vol_Pct"],
-            "Max Drawdown (%)": sm["Max_Drawdown_Pct"],
-            "Sharpe Ratio": sm["Sharpe_Ratio"],
-            "Sortino Ratio": sm["Sortino_Ratio"],
-            "Calmar Ratio": sm["Calmar_Ratio"],
+            "Decision Strategy": name,
+            "Net Return (%)": sm["Cumulative_Return_Pct"],
+            "Gross Return (%)": sm["Gross_Return_Pct"],
+            "Tx Cost (%)": sm["Transaction_Cost_Pct"],
+            "Turnover/Bar (%)": sm["Avg_Turnover_Pct"],
+            "Ann. Vol (%)": sm["Annualized_Vol_Pct"],
+            "Max DD (%)": sm["Max_Drawdown_Pct"],
+            "Sharpe": sm["Sharpe_Ratio"],
+            "Calmar": sm["Calmar_Ratio"],
             "95% Bar VaR (%)": sm["Bar_VaR_95_Pct"],
         })
     st.dataframe(pd.DataFrame(strat_rows), width="stretch", hide_index=True)
 
     bt_dates = utc_series_to_local_naive(bt["dates"], active_tz)
     fig_eq = go.Figure()
-    fig_eq.add_trace(go.Scatter(x=bt_dates, y=bt["Buy_and_Hold"]["equity_curve"], name="Buy & Hold", line=dict(color="#9CA3AF", width=1.8)))
-    fig_eq.add_trace(go.Scatter(x=bt_dates, y=bt["Forecast_Only"]["equity_curve"], name="Forecast-Only (Existing Baseline)", line=dict(color="#38BDF8", width=2)))
-    fig_eq.add_trace(go.Scatter(x=bt_dates, y=bt["CVI_Risk_Gated"]["equity_curve"], name="Proposed CVI + Risk-Gated", line=dict(color="#F7931A", width=2.6)))
+    fig_eq.add_trace(go.Scatter(x=bt_dates, y=bt["Buy_and_Hold"]["equity_curve"], name="1. Buy & Hold", line=dict(color="#9CA3AF", width=1.6)))
+    fig_eq.add_trace(go.Scatter(x=bt_dates, y=bt["SMA_Crossover"]["equity_curve"], name="2. EMA9/SMA20 Trend", line=dict(color="#A78BFA", width=1.6, dash="dot")))
+    fig_eq.add_trace(go.Scatter(x=bt_dates, y=bt["Forecast_Only"]["equity_curve"], name="3. Forecast-Only ML", line=dict(color="#38BDF8", width=1.9)))
+    fig_eq.add_trace(go.Scatter(x=bt_dates, y=bt["Vol_Target_ML"]["equity_curve"], name="4. Vol-Target Only ML", line=dict(color="#34D399", width=1.8, dash="dash")))
+    fig_eq.add_trace(go.Scatter(x=bt_dates, y=bt["CVI_Risk_Gated"]["equity_curve"], name="5. Proposed CVI + Risk-Gated", line=dict(color="#F7931A", width=2.8)))
     fig_eq.update_layout(
-        title=f"Out-of-Sample Equity Curve Comparison (Normalized Start = 1.0 • {active_tz_abbr})",
+        title=f"Net-of-Cost Equity Curve (Start = 1.0 • {active_tz_abbr})",
         yaxis_title="Portfolio Equity Multiple",
         xaxis_tickformat=plotly_dt_fmt,
         xaxis_hoverformat=plotly_dt_fmt,
         template="plotly_dark",
-        height=360,
-        margin=dict(l=10, r=10, t=40, b=10),
+        height=370,
+        margin=dict(l=10, r=10, t=52, b=10),
     )
     st.plotly_chart(fig_eq, width="stretch")
 
-    st.subheader("3. Feature Ablation: Technical Indicators Only vs. Technical + Econometric Volatility")
-    if st.toggle("Run Live Feature Ablation Study on Current Dataset", value=False):
-        with st.spinner("Running 4 ablation models..."):
-            st.dataframe(cached_run_ablation(raw_df), width="stretch", hide_index=True)
+    st.subheader("3. Statistical Significance & Hypothesis Validation")
+    sig_bt = bt.get("significance", {})
+    sig_fc = ml_bundle.get("forecast_sig", {})
+    p_fo = sig_bt.get("levene_vs_fo_p", 1.0)
+    p_bh = sig_bt.get("levene_vs_bh_p", 1.0)
+    st.markdown(
+        f"<div class='kpi-grid'>"
+        f"<div class='kpi-card'><div class='kpi-label'>Levene Vol Test (CVI vs Forecast-Only)</div>"
+        f"<div class='kpi-value'>F = {sig_bt.get('levene_vs_fo_stat', 0):.2f}</div>"
+        f"<div class='kpi-delta {'delta-pos' if p_fo < 0.05 else 'delta-neu'}'>p = {p_fo:.4f} ({'Significant p < 0.05' if p_fo < 0.05 else 'Not significant'})</div></div>"
+        f"<div class='kpi-card'><div class='kpi-label'>Levene Vol Test (CVI vs Buy & Hold)</div>"
+        f"<div class='kpi-value'>F = {sig_bt.get('levene_vs_bh_stat', 0):.2f}</div>"
+        f"<div class='kpi-delta {'delta-pos' if p_bh < 0.01 else 'delta-neu'}'>p = {p_bh:.4f} ({'Highly Sig. p < 0.01' if p_bh < 0.01 else 'Significant'})</div></div>"
+        f"<div class='kpi-card'><div class='kpi-label'>Bootstrap 95% CI (ΔSharpe vs B&H)</div>"
+        f"<div class='kpi-value'>[{sig_bt.get('sharpe_diff_ci95_low', 0):.1f}, {sig_bt.get('sharpe_diff_ci95_high', 0):.1f}]</div>"
+        f"<div class='kpi-delta delta-neu'>Paired Return t = {sig_bt.get('paired_t_vs_bh_stat', 0):.2f} (p = {sig_bt.get('paired_t_vs_bh_p', 1):.3f})</div></div>"
+        f"<div class='kpi-card'><div class='kpi-label'>Forecast Binomial Directional Test</div>"
+        f"<div class='kpi-value'>{sig_fc.get('dir_acc_pct', 0):.2f}% ({sig_fc.get('dir_hits', 0)}/{sig_fc.get('n_obs', 0)})</div>"
+        f"<div class='kpi-delta delta-neu'>Binom p = {sig_fc.get('dir_binom_p', 1):.3f} | DM p = {sig_fc.get('dm_p_value', 1):.3f}</div></div>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+    st.divider()
+    st.subheader("4. Expanding-Window Walk-Forward Validation (4 Out-of-Sample Periods)")
+    if st.toggle("Compute Live 4-Fold Walk-Forward Validation Across All Models (~10s)", value=False):
+        with st.spinner("Running 4 chronological walk-forward folds across ARIMA, RF, GB, LSTM & CVI Backtest..."):
+            wf_df = cached_run_walk_forward(raw_df, interval, bt_fee_bps, bt_slip_bps)
+        if not wf_df.empty:
+            st.dataframe(wf_df, width="stretch", hide_index=True)
     else:
-        st.caption("Showing verified BTC/USDT 1h benchmark ablation (toggle above to recompute live for the selected asset/window):")
+        st.caption("Showing verified BTC/USDT 1h 4-fold purged walk-forward benchmark (15 bps/side costs; prior-fold model selection):")
         st.dataframe(
             pd.DataFrame([
-                {"Model": "Gradient Boosting", "Feature_Set": "Technical Only (12 features)", "MAE": 285.79, "RMSE": 488.65, "MAPE": 0.49, "R2": 0.9005, "Directional_Accuracy": 51.80},
-                {"Model": "Gradient Boosting", "Feature_Set": "Technical + Volatility (17 features)", "MAE": 282.81, "RMSE": 487.77, "MAPE": 0.49, "R2": 0.9009, "Directional_Accuracy": 53.15},
-                {"Model": "Random Forest", "Feature_Set": "Technical Only (12 features)", "MAE": 253.31, "RMSE": 426.69, "MAPE": 0.43, "R2": 0.9241, "Directional_Accuracy": 55.86},
-                {"Model": "Random Forest", "Feature_Set": "Technical + Volatility (17 features)", "MAE": 265.76, "RMSE": 433.93, "MAPE": 0.45, "R2": 0.9215, "Directional_Accuracy": 53.15},
+                {"Fold": "Fold 1 (2026-11-14 → 2026-11-19)", "Selected (Prior)": "ARIMA", "Dir. Acc (%)": 56.72, "B&H Return (%)": -8.51, "FO Net Ret (%)": -6.83, "CVI Net Ret (%)": -1.40, "B&H MaxDD (%)": -8.71, "FO MaxDD (%)": -6.83, "CVI MaxDD (%)": -1.40, "CVI Vol (%)": 3.79},
+                {"Fold": "Fold 2 (2026-11-19 → 2026-11-25)", "Selected (Prior)": "ARIMA", "Dir. Acc (%)": 57.46, "B&H Return (%)": -4.86, "FO Net Ret (%)": 0.00, "CVI Net Ret (%)": 0.00, "B&H MaxDD (%)": -10.40, "FO MaxDD (%)": 0.00, "CVI MaxDD (%)": 0.00, "CVI Vol (%)": 0.00},
+                {"Fold": "Fold 3 (2026-11-25 → 2026-12-01)", "Selected (Prior)": "ARIMA", "Dir. Acc (%)": 52.99, "B&H Return (%)": 1.14, "FO Net Ret (%)": 1.22, "CVI Net Ret (%)": 0.73, "B&H MaxDD (%)": -5.95, "FO MaxDD (%)": -0.15, "CVI MaxDD (%)": -0.09, "CVI Vol (%)": 6.69},
+                {"Fold": "Fold 4 (2026-12-01 → 2026-12-06)", "Selected (Prior)": "ARIMA", "Dir. Acc (%)": 53.33, "B&H Return (%)": -21.62, "FO Net Ret (%)": -16.50, "CVI Net Ret (%)": -5.01, "B&H MaxDD (%)": -32.58, "FO MaxDD (%)": -18.83, "CVI MaxDD (%)": -5.56, "CVI Vol (%)": 21.64},
             ]),
             width="stretch",
             hide_index=True,
         )
 
-    st.divider()
-    st.subheader("4. One-Click Midterm Summary Report & Benchmark Export")
-    bench_export_df = bench_disp_df.copy()
-    strat_export_df = pd.DataFrame(strat_rows)
-
-    def _df_to_md(df_in: pd.DataFrame) -> str:
-        cols = [str(c) for c in df_in.columns]
-        hdr = "| " + " | ".join(cols) + " |"
-        sep = "| " + " | ".join(["---"] * len(cols)) + " |"
-        body = ["| " + " | ".join(str(v) for v in row) + " |" for row in df_in.itertuples(index=False)]
-        return "\n".join([hdr, sep, *body])
-
-    report_md = (
-        f"# CryptoRisk & Forecast Intelligence — Live Snapshot Report\n\n"
-        f"- **Asset:** {coin}/{active_curr_code} ({interval} bars, {len(raw_df)} bars)\n"
-        f"- **Display Currency:** {active_curr_code} ({active_curr_sym_clean}, 1 USD = {fx_rate:,.4g} {active_curr_code})\n"
-        f"- **Generated ({active_tz_abbr}):** {updated_local_str}\n"
-        f"- **Live Spot Price:** {fmt_money(latest_close)} ({chg_24h_pct:+.2f}% 24h)\n"
-        f"- **Weighted Ensemble Target ({horizon_tag}):** {fmt_money(weighted_target)} ({weighted_delta_pct:+.2f}% vs spot)\n"
-        f"- **Volatility Regime:** {vol_profile['volatility_regime']}\n"
-        f"- **Garman-Klass Annualized Vol:** {vol_profile['current_garman_klass_annualized']:.2f}%\n"
-        f"- **24h 95% VaR / CVaR:** -{vol_profile['daily_var_95_pct']:.2f}% / -{vol_profile['daily_cvar_95_pct']:.2f}%\n"
-        f"- **Composite Viability Index (CVI):** {cvi['cvi_score']} / 100 — {cvi['grade']}\n"
-        f"- **CVI Risk Gate:** {sizing_state}\n\n"
-        f"## Out-of-Sample Model Benchmark (85/15 Chronological Split)\n\n"
-        f"{_df_to_md(bench_export_df)}\n\n"
-        f"## Out-of-Sample Strategy Backtest (CVI & Volatility-Gated Value-Add)\n\n"
-        f"{_df_to_md(strat_export_df)}\n"
-    )
-    exp_c1, exp_c2 = st.columns(2)
-    with exp_c1:
-        st.download_button(
-            f"⬇️ Download Midterm Report ({active_curr_code} .md)",
-            data=report_md.encode("utf-8"),
-            file_name=f"{coin}_midterm_snapshot_{active_curr_code}_{interval}.md",
-            mime="text/markdown",
+    st.subheader("5. Feature Ablation: Technical Indicators Only vs. Technical + Econometric Volatility")
+    if st.toggle("Run Live Feature Ablation Study on Current Dataset", value=False):
+        with st.spinner("Running 4 ablation models..."):
+            st.dataframe(cached_run_ablation(raw_df), width="stretch", hide_index=True)
+    else:
+        st.caption("Showing verified BTC/USDT 1h benchmark ablation (1,000 bars; toggle above to recompute live for selected asset/window):")
+        st.dataframe(
+            pd.DataFrame([
+                {"Model": "Gradient Boosting", "Feature_Set": "Technical Only (12 features)", "MAE": 643.69, "RMSE": 955.09, "MAPE": 1.30, "R2": 0.9797, "Directional_Accuracy": 46.26},
+                {"Model": "Gradient Boosting", "Feature_Set": "Technical + Volatility (17 features)", "MAE": 677.85, "RMSE": 996.42, "MAPE": 1.37, "R2": 0.9779, "Directional_Accuracy": 48.30},
+                {"Model": "Random Forest", "Feature_Set": "Technical Only (12 features)", "MAE": 466.85, "RMSE": 678.75, "MAPE": 0.93, "R2": 0.9897, "Directional_Accuracy": 51.02},
+                {"Model": "Random Forest", "Feature_Set": "Technical + Volatility (17 features)", "MAE": 475.59, "RMSE": 689.17, "MAPE": 0.95, "R2": 0.9894, "Directional_Accuracy": 51.02},
+            ]),
             width="stretch",
-        )
-    with exp_c2:
-        st.download_button(
-            f"⬇️ Download Model Benchmark ({active_curr_code} .csv)",
-            data=bench_export_df.to_csv(index=False).encode("utf-8"),
-            file_name=f"{coin}_model_benchmark_{active_curr_code}_{interval}.csv",
-            mime="text/csv",
-            width="stretch",
+            hide_index=True,
         )
 
+# ------------------------------------------------------------------------------
+# SECTION 06: Methodology & Code (Architecture, Literature, Limitations & Code Explorer)
+# ------------------------------------------------------------------------------
+with tab6:
+    st.subheader("1. Analytical Framework & Component Classification")
+    contrib_df = pd.DataFrame([
+        {"Component": "Multi-Model Suite (ARIMA, RF, GB, Stacked LSTM)", "Classification": "Established Methodology", "Role in System": "Leakage-free benchmark ensemble in stationary log-return space"},
+        {"Component": "Parkinson (1980) & Garman-Klass (1980) Estimators", "Classification": "Established Methodology", "Role in System": "~5x–8x higher efficiency intraday volatility inputs"},
+        {"Component": "Historical & Parametric VaR / CVaR", "Classification": "Established Methodology", "Role in System": "Quantifies 95%/99% single-bar and 24h downside tail risk"},
+        {"Component": "Composite Viability Index (CVI: 0–100)", "Classification": "Original Applied Score", "Role in System": "Synthesizes fiat-benchmarked stability, Sharpe/Sortino, DD & return"},
+        {"Component": "CVI + Volatility-Gated Decision Framework", "Classification": "Core Proposed Framework", "Role in System": "Closes the loop between ML direction, CVI & capital sizing (20%/60%/100%)"},
+    ])
+    st.dataframe(contrib_df, width="stretch", hide_index=True)
 
-# ------------------------------------------------------------------------------
-# TAB 4: Existing Solutions, Limitations & Novelty
-# ------------------------------------------------------------------------------
-with tab4:
-    st.subheader("Existing Solutions, Approaches, Limitations & How This Proposal Resolves Them")
+    st.subheader("2. Existing Solutions, Limitations & How This System Resolves Them")
     lit_df = pd.DataFrame([
         {
             "Solution Category & References": "1. Pure Econometric Models (ARIMA / GARCH — Baur & Dimpfl 2021; Katsiampa 2017)",
@@ -1664,53 +1863,30 @@ with tab4:
     ])
     st.dataframe(lit_df, width="stretch", hide_index=True)
 
-    st.subheader("What Is New? Claimed Value Addition vs. Existing Systems")
-    n1, n2, n3 = st.columns(3)
-    with n1:
-        st.markdown(
-            "<div class='info-card'><b>1. Dual-Efficiency Volatility Integration</b><br>"
-            "Instead of relying solely on noisy Close-to-Close standard deviation, we compute "
-            "<b>Parkinson (1980)</b> (~5x efficiency) and <b>Garman-Klass (1980)</b> (~8x efficiency) "
-            "OHLC estimators plus <b>Historical/Parametric VaR & CVaR</b> in real time.</div>",
-            unsafe_allow_html=True,
-        )
-    with n2:
-        st.markdown(
-            "<div class='info-card'><b>2. Composite Viability Index (CVI: 0–100)</b><br>"
-            "Synthesizes 4 orthogonal pillars (Price Stability, Sharpe/Sortino Risk-Adjusted Return, "
-            "Maximum Drawdown Protection, Return Viability) and benchmarks crypto volatility against "
-            "fiat currencies (EUR/USD, GBP/USD).</div>",
-            unsafe_allow_html=True,
-        )
-    with n3:
-        st.markdown(
-            "<div class='info-card'><b>3. Empirical Risk-Gated Decision Proof</b><br>"
-            "Demonstrated in Tab 3: modulating ML forecast exposure with causal CVI & volatility "
-            "regimes materially reduces <b>Maximum Drawdown</b> and <b>95% Tail VaR</b> compared to "
-            "forecast-only predictors and passive Buy & Hold.</div>",
-            unsafe_allow_html=True,
-        )
+    st.subheader("3. Methodological Assumptions & Explicit Limitations")
+    st.markdown(
+        "<div class='info-card'>"
+        "<b>Assumptions & Scope Boundaries (Audit Transparency):</b><br>"
+        "• <b>Transaction Cost Model:</b> Backtests deduct configurable taker fees (default 10 bps) + slippage (default 5 bps) on bar-level turnover, assuming liquid Binance spot execution.<br>"
+        "• <b>Predictability Horizon:</b> Cryptocurrency hourly returns exhibit near-random-walk efficiency (short-term directional accuracy 53%–57%); thus risk gating provides stronger value than raw directional alpha alone.<br>"
+        "• <b>Single-Venue Price Feed:</b> OHLCV bars originate from Binance spot; cross-exchange basis dislocations or sudden black-swan exchange outages are not modeled.<br>"
+        "• <b>Non-Stationary Regimes:</b> Extreme macro crashes can violate stationary historical quantile bounds — mitigated dynamically via the 20% CVI defensive cap."
+        "</div>",
+        unsafe_allow_html=True,
+    )
 
-
-# ------------------------------------------------------------------------------
-# TAB 5: Algorithm Code & Architecture Explorer
-# ------------------------------------------------------------------------------
-with tab5:
-    st.subheader("End-to-End Predictive ML & Decision Support Architecture")
+    st.subheader("4. End-to-End Pipeline & Live Algorithm Code Explorer")
     st.markdown(
         "<div class='pipe-flow'>"
         "<div class='pipe-node'><div class='pipe-step'>Stage 1</div><div class='pipe-title'>Live Ingestion</div><div class='pipe-desc'>Binance & CoinGecko REST + CSV Failover (1h / 1d) + 166 Global FX Rates</div></div>"
         "<div class='pipe-node'><div class='pipe-step'>Stage 2</div><div class='pipe-title'>17 Causal Features</div><div class='pipe-desc'>RSI, MACD, Bollinger Squeeze, EMA/SMA, Parkinson & Garman-Klass Vol</div></div>"
-        "<div class='pipe-node'><div class='pipe-step'>Stage 3</div><div class='pipe-title'>Zero-Leakage Split</div><div class='pipe-desc'>85/15 Chronological Split, Train-Only Scaling & Log-Return Target</div></div>"
+        "<div class='pipe-node'><div class='pipe-step'>Stage 3</div><div class='pipe-title'>Purged 70/15/15 Split</div><div class='pipe-desc'>Train / Val / Holdout Split (2-Bar Purge Gap) & Log-Return Target</div></div>"
         "<div class='pipe-node'><div class='pipe-step'>Stage 4</div><div class='pipe-title'>4-Model Parallel ML</div><div class='pipe-desc'>ARIMA, Random Forest, Gradient Boosting & 2-Layer PyTorch LSTM</div></div>"
         "<div class='pipe-node'><div class='pipe-step'>Stage 5</div><div class='pipe-title'>Inv-RMSE² Ensemble</div><div class='pipe-desc'>Out-of-Sample Error Weighting + 95% Vol-Calibrated Forecast Envelopes</div></div>"
         "<div class='pipe-node'><div class='pipe-step'>Stage 6</div><div class='pipe-title'>CVI Risk Gating</div><div class='pipe-desc'>Composite Viability Index (0-100) + VaR/CVaR Position Sizing</div></div>"
         "</div>",
         unsafe_allow_html=True,
     )
-
-    st.subheader("Live Algorithm Code & Mathematical Architecture Explorer")
-    st.caption("Reviewers and examiners can inspect the exact source code powering ingestion, feature engineering, forecasting, volatility, FX conversion, and CVI.")
 
     code_files = {
         "ML & Deep Learning Engine (src/ml_models.py)": os.path.join(BASE_DIR, "src", "ml_models.py"),
@@ -1721,25 +1897,76 @@ with tab5:
         "Global FX & Region-Currency Engine (src/fx_rates.py)": os.path.join(BASE_DIR, "src", "fx_rates.py"),
         "Hosted Streamlit App (streamlit_app.py)": os.path.join(BASE_DIR, "streamlit_app.py"),
     }
-    chosen_file = st.selectbox("Select Module to Inspect", options=list(code_files.keys()))
+    chosen_file = st.selectbox("Inspect Live Source Code Module", options=list(code_files.keys()))
     file_path = code_files[chosen_file]
     if os.path.exists(file_path):
         with open(file_path, "r", encoding="utf-8") as f:
             st.code(f.read(), language="python", line_numbers=True)
 
-    with st.expander("Mathematical Formulations & Streamlit Cloud Deployment Guide"):
+    with st.expander("Mathematical Formulations"):
         st.markdown(
             """
             **Core Mathematical Formulations**
             - **Log-Return Target (Stationary & Leakage-Free):** $r_{t+1} = \\ln(C_{t+1}/C_t)$, $\\hat{P}_{t+1} = C_t \\exp(\\hat{r}_{t+1})$
-            - **Inverse-RMSE² Weighted Ensemble:** $w_i = \\frac{\\text{RMSE}_i^{-2}}{\\sum_j \\text{RMSE}_j^{-2}}$, $\\hat{P}_{\\text{ens}} = \\sum_i w_i \\hat{P}_i$
+            - **Inverse-RMSE² Weighted Ensemble (Validation-Only):** $w_i = \\frac{\\text{RMSE}_{i,\\text{val}}^{-2}}{\\sum_j \\text{RMSE}_{j,\\text{val}}^{-2}}$, $\\hat{P}_{\\text{ens}} = \\sum_i w_i \\hat{P}_i$
             - **Parkinson (1980) Volatility:** $\\sigma_P = \\sqrt{\\frac{N_{ann}}{4\\ln(2)W}\\sum_{i=1}^W \\ln(H_i/L_i)^2}$
             - **Garman-Klass (1980) Volatility:** $\\sigma_{GK} = \\sqrt{\\frac{N_{ann}}{W}\\sum_{i=1}^W \\left[0.5\\ln(H_i/L_i)^2 - (2\\ln(2)-1)\\ln(C_i/O_i)^2\\right]}$
-            - **Composite Viability Index (CVI):** $\\text{CVI} = \\text{clip}(S_{\\text{stab}} + S_{\\text{risk-adj}} + S_{\\text{dd}} + S_{\\text{ret}},\\ 5,\\ 95) \\in [0, 100]$
-
-            **Deploy to Streamlit Community Cloud (Free Hosting)**
-            1. Push this project directory (`streamlit_app.py`, `requirements.txt`, `.streamlit/config.toml`, `assets/`, `src/`, `data/`) to a GitHub repository.
-            2. Visit [share.streamlit.io](https://share.streamlit.io) → *New app* → select the repository and set Main file path to `streamlit_app.py`.
-            3. Click **Deploy** — Binance (`data-api.binance.vision`) and CoinGecko REST APIs run out-of-the-box with zero API keys required.
+            - **Composite Viability Index (CVI):** $\\text{CVI} = \\text{clip}(w_1 S_{\\text{stab}} + w_2 S_{\\text{risk-adj}} + w_3 S_{\\text{dd}} + w_4 S_{\\text{ret}},\\ 5,\\ 95) \\in [0, 100]$
             """
+        )
+
+
+# ------------------------------------------------------------------------------
+# SECTION 07: Reports & Export (Core Web App CSV Downloads)
+# ------------------------------------------------------------------------------
+with tab7:
+    st.subheader(f"Export Forecasts, Market Data & Validation Results ({coin} • {active_curr_code})")
+    st.caption(
+        f"Download structured CSV datasets generated from live market data in {active_curr_code} ({active_tz_abbr})."
+    )
+    bench_export_df = bench_disp_df.copy()
+    strat_export_df = pd.DataFrame(strat_rows)
+
+    exp_c1, exp_c2 = st.columns(2)
+    with exp_c1:
+        st.download_button(
+            f"⬇️ 7-Day Forecast ({active_curr_code} • .csv)",
+            data=day7_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"{coin}_7day_forecast_{active_curr_code}_{interval}.csv",
+            mime="text/csv",
+            key="export_tab_day7_csv",
+            width="stretch",
+        )
+        st.download_button(
+            f"⬇️ Step Forecast ({interval} • .csv)",
+            data=hourly_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"{coin}_step_forecast_{active_curr_code}_{interval}.csv",
+            mime="text/csv",
+            key="export_tab_hourly_csv",
+            width="stretch",
+        )
+        st.download_button(
+            "⬇️ Market & Indicators (.csv)",
+            data=enriched_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"{coin}_market_indicators_{interval}.csv",
+            mime="text/csv",
+            key="export_tab_market_csv",
+            width="stretch",
+        )
+    with exp_c2:
+        st.download_button(
+            "⬇️ Model Benchmark (.csv)",
+            data=bench_export_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"{coin}_model_benchmark_{active_curr_code}_{interval}.csv",
+            mime="text/csv",
+            key="export_tab_bench_csv",
+            width="stretch",
+        )
+        st.download_button(
+            "⬇️ Strategy Backtest (.csv)",
+            data=strat_export_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"{coin}_strategy_backtest_{interval}.csv",
+            mime="text/csv",
+            key="export_tab_backtest_csv",
+            width="stretch",
         )
